@@ -259,3 +259,11 @@ def test_admin_disabled_without_token(client):
 def test_health_and_policy(client):
     assert client.get("/healthz").json()["status"] == "ok"
     assert "support-bot" in client.get("/v1/policy").json()["agents"]
+
+
+def test_docs_page_shows_chat_body_and_headers(client):
+    spec = client.get("/openapi.json").json()
+    for path in ("/v1/chat/completions", "/v1/policy/check"):
+        op = spec["paths"][path]["post"]
+        assert "examples" in op["requestBody"]["content"]["application/json"]
+        assert {p["name"] for p in op["parameters"]} == {"x-agent-id", "x-user-id"}
