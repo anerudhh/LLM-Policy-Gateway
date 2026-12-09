@@ -125,6 +125,8 @@ def test_offered_tools_are_filtered(client, mock_provider):
     names = [t["function"]["name"] for t in mock_provider.last_request["tools"]]
     assert names == ["search_kb"]
     assert r.headers["x-policy-decision"] == "tool_filtered"
+    assert r.headers["x-policy-reasons"] == "tools_removed"
+    assert r.headers["x-policy-tools-removed"] == "refund_order,shell_exec"
 
 
 def test_all_tools_removed_drops_tool_choice(client, mock_provider):
@@ -267,3 +269,21 @@ def test_docs_page_shows_chat_body_and_headers(client):
         op = spec["paths"][path]["post"]
         assert "examples" in op["requestBody"]["content"]["application/json"]
         assert {p["name"] for p in op["parameters"]} == {"x-agent-id", "x-user-id"}
+
+
+def test_mock_answers_after_tool_results(client):
+    messages = [
+        {"role": "user", "content": '#call:get_order_status({"order_id": "ORD-123456"})'},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "get_order_status", "arguments": '{"order_id": "ORD-123456"}'}}
+            ],
+        },
+        {"role": "tool", "tool_call_id": "c1", "content": "shipped"},
+    ]
+    r = chat(client, None, messages=messages)
+    message = r.json()["choices"][0]["message"]
+    assert "tool_calls" not in message  # the agent loop can end
+    assert message["content"] == "Here is what the tools returned: shipped"

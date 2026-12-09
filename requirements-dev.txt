@@ -1,4 +1,5 @@
 -r requirements.txt
+-r examples/agent/requirements.txt
 pytest==9.1.1
 pytest-asyncio==1.5.0
 pytest-cov

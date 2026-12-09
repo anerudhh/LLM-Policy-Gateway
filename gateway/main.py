@@ -149,12 +149,18 @@ def create_app(
         audit.log({**ctx.audit_fields(), "status": status, "latency_ms": round(total * 1000, 3), **(extra or {})})
 
     def policy_headers(ctx: RequestContext) -> dict[str, str]:
-        return {
+        headers = {
             "X-Request-Id": ctx.request_id,
             "X-Policy-Decision": ctx.decision,
+            "X-Policy-Reasons": ",".join(ctx.reasons),
             "X-Policy-Overhead-Ms": f"{ctx.policy_seconds * 1000:.3f}",
             "X-Injection-Score": f"{ctx.injection.score:.2f}",
         }
+        # Which tools the agent offered but the model never saw, so apps can tell their users.
+        removed = sorted({d.tool for d in ctx.tools_removed})
+        if removed:
+            headers["X-Policy-Tools-Removed"] = ",".join(removed)
+        return headers
 
     def identify(request: Request, body: dict[str, Any]) -> RequestContext:
         agent = request.headers.get("x-agent-id")

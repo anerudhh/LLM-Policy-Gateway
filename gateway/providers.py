@@ -185,8 +185,13 @@ _CALL_DIRECTIVE = re.compile(r"#call:([\w.\-]+)\((\{.*?\})?\)", re.S)
 
 
 class MockProvider:
-    """Echoes the last user message. ``#call:tool_name({"arg": 1})`` makes it emit a tool call,
-    which is how tests and demos exercise the tool policy without a real model."""
+    """A deterministic stand-in for a model, for tests and demos.
+
+    * ``#call:tool_name({"arg": 1})`` in the last user message makes it emit that tool call,
+      which is how tests and demos exercise the tool policy without a real model.
+    * After tool results come back (the last message has role ``tool``), it answers with
+      them instead, so an agent loop ends just as it would with a real model.
+    * Otherwise it echoes the last user message, showing exactly what reached the model."""
 
     name = "mock"
 
@@ -198,9 +203,18 @@ class MockProvider:
         self.last_request = body
         if self.latency_ms:
             await asyncio.sleep(self.latency_ms / 1000)
-        last_user = next((m for m in reversed(body.get("messages", [])) if m.get("role") == "user"), {})
-        text = _text_of(last_user.get("content"))
+        messages = body.get("messages", [])
         model = body.get("model") or "mock-1"
+        if messages and messages[-1].get("role") == "tool":
+            results = []
+            for m in reversed(messages):
+                if m.get("role") != "tool":
+                    break
+                results.append(_text_of(m.get("content")))
+            summary = "; ".join(reversed(results))
+            return _completion(model, {"role": "assistant", "content": f"Here is what the tools returned: {summary}"})
+        last_user = next((m for m in reversed(messages) if m.get("role") == "user"), {})
+        text = _text_of(last_user.get("content"))
         calls = _CALL_DIRECTIVE.findall(text)
         if calls:
             tool_calls = [
