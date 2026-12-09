@@ -1,0 +1,7 @@
+apiVersion: 1
+providers:
+  - name: llm-policy-gateway
+    folder: ""
+    type: file
+    options:
+      path: /var/lib/grafana/dashboards

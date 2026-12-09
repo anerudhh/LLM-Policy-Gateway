@@ -1,0 +1,66 @@
+# LLM Policy Gateway - policy file
+#
+# defaults : profile every agent starts from (unknown agents get exactly this)
+# agents   : per-agent overrides, deep-merged on top of defaults
+# global   : rules that no agent can override
+#
+# Agents identify themselves with the X-Agent-Id header; users with X-User-Id.
+# Reload without restarting: POST /admin/reload (needs GATEWAY_ADMIN_TOKEN).
+
+version: 1
+
+defaults:
+  pii:
+    action: redact          # redact | block | allow
+    mode: mask              # mask -> [EMAIL]   pseudonymize -> <EMAIL_1>, restored in the answer
+    types: [email, phone, aadhaar, pan, credit_card, secret]
+    scan_responses: true    # also mask PII the model itself produces
+  injection:
+    action: block           # block | flag | allow
+    threshold: 0.6
+    scan_roles: [user, tool, function]
+  tools:
+    allow: []               # least privilege: no tools unless an agent profile grants them
+    deny: []
+
+global:
+  tools:
+    deny:
+      - "shell*"
+      - "exec*"
+      - "run_command"
+      - "*delete*"
+      - "drop_*"
+
+agents:
+  support-bot:
+    pii:
+      mode: pseudonymize    # the model sees <EMAIL_1>; the customer still gets their own address back
+    tools:
+      allow: [search_kb, get_order_status, create_ticket, send_email]
+      deny: ["refund_*"]
+      rules:
+        send_email:
+          args:
+            to: "[^@\\s]+@(example\\.com|example\\.in)"   # only internal addresses
+        get_order_status:
+          args:
+            order_id: "ORD-[0-9]{6}"
+
+  analyst-bot:
+    pii:
+      action: allow         # works on internal data; PII is still counted and logged
+    injection:
+      action: flag          # don't block analysts, but mark suspicious prompts
+    tools:
+      allow: ["sql_query", "chart_*"]
+      rules:
+        sql_query:
+          args:
+            query: "(?is)\\s*(select|with)\\b(?!.*\\b(insert|update|delete|drop|alter|grant|truncate)\\b).*"
+
+  kyc-bot:
+    pii:
+      action: block         # this agent must never send raw identity documents to the model
+    tools:
+      allow: [verify_document_status]

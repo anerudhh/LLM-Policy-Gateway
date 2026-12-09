@@ -1,0 +1,213 @@
+"""FastAPI app: an OpenAI-compatible endpoint that enforces policy before and after the model."""
+
+from __future__ import annotations
+
+import hmac
+import time
+from contextlib import asynccontextmanager
+from typing import Any
+
+from fastapi import FastAPI, Header, HTTPException, Request
+from fastapi.responses import JSONResponse, Response
+from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
+from pydantic import BaseModel
+
+from . import __version__, audit
+from .config import Settings
+from .engine import Engine, PolicyViolation, RequestContext
+from .metrics import Metrics
+from .policy import Policy
+from .providers import Provider, ProviderError, build_provider
+
+
+class ToolAuthRequest(BaseModel):
+    agent: str | None = None
+    tool: str
+    arguments: dict[str, Any] | str | None = None
+
+
+def create_app(
+    settings: Settings | None = None, provider: Provider | None = None, policy: Policy | None = None, metrics: Metrics | None = None
+) -> FastAPI:
+    settings = settings or Settings.from_env()
+    audit.configure(settings.audit_log_path)
+    state: dict[str, Any] = {
+        "engine": Engine(policy or Policy.from_file(settings.policy_path)),
+        "provider": provider
+        or build_provider(
+            settings.provider,
+            settings.upstream_base_url,
+            settings.upstream_api_key,
+            settings.upstream_timeout,
+            settings.mock_latency_ms,
+            settings.default_model,
+        ),
+        "metrics": metrics or Metrics(),
+    }
+    state["metrics"].policy_loads.inc()
+
+    @asynccontextmanager
+    async def lifespan(_: FastAPI):
+        yield
+        await state["provider"].aclose()
+
+    app = FastAPI(title="LLM Policy Gateway", version=__version__, lifespan=lifespan)
+    app.state.gateway = state
+
+    def engine() -> Engine:
+        return state["engine"]
+
+    def m() -> Metrics:
+        return state["metrics"]
+
+    def record(ctx: RequestContext, started: float, status: int, extra: dict[str, Any] | None = None) -> None:
+        total = time.perf_counter() - started
+        met = m()
+        met.requests.labels(ctx.agent, ctx.decision).inc()
+        met.latency.labels(ctx.agent).observe(total)
+        met.policy_latency.observe(ctx.policy_seconds)
+        met.injection_score.observe(ctx.injection.score)
+        for signal in ctx.injection.signals:
+            met.policy_hits.labels("injection", signal, "request").inc()
+        for kind, n in ctx.pii_in.items():
+            met.pii.labels(kind, "request").inc(n)
+            met.policy_hits.labels("pii", kind, "request").inc(n)
+        for kind, n in ctx.pii_out.items():
+            met.pii.labels(kind, "response").inc(n)
+            met.policy_hits.labels("pii", kind, "response").inc(n)
+        for d in ctx.tools_removed:
+            met.policy_hits.labels("tools", d.reason, "request").inc()
+        for d in ctx.tool_calls_blocked:
+            met.policy_hits.labels("tools", d.reason, "response").inc()
+            met.blocked.labels(ctx.agent, "tool_call").inc()
+        audit.log({**ctx.audit_fields(), "status": status, "latency_ms": round(total * 1000, 3), **(extra or {})})
+
+    def policy_headers(ctx: RequestContext) -> dict[str, str]:
+        return {
+            "X-Request-Id": ctx.request_id,
+            "X-Policy-Decision": ctx.decision,
+            "X-Policy-Overhead-Ms": f"{ctx.policy_seconds * 1000:.3f}",
+            "X-Injection-Score": f"{ctx.injection.score:.2f}",
+        }
+
+    def identify(request: Request, body: dict[str, Any]) -> RequestContext:
+        agent = request.headers.get("x-agent-id")
+        if settings.require_agent_header and not agent:
+            raise HTTPException(400, "X-Agent-Id header is required")
+        user = request.headers.get("x-user-id") or (body.get("user") if isinstance(body.get("user"), str) else None)
+        return engine().new_context(user, agent, request.headers.get("x-request-id"))
+
+    async def read_json(request: Request) -> dict[str, Any]:
+        try:
+            body = await request.json()
+        except ValueError as exc:
+            raise HTTPException(400, "body must be JSON") from exc
+        if not isinstance(body, dict):
+            raise HTTPException(400, "body must be a JSON object")
+        return body
+
+    # ------------------------------------------------------------------ routes
+    @app.post("/v1/chat/completions")
+    async def chat_completions(request: Request) -> Response:
+        started = time.perf_counter()
+        body = await read_json(request)
+        ctx = identify(request, body)
+        if body.get("stream"):
+            ctx.escalate("block", "streaming_unsupported")
+            record(ctx, started, 400)
+            return JSONResponse(
+                {
+                    "error": {
+                        "type": "invalid_request",
+                        "code": "streaming_unsupported",
+                        "message": "stream=true is not supported: the gateway must inspect the full response.",
+                    }
+                },
+                status_code=400,
+                headers=policy_headers(ctx),
+            )
+        try:
+            outbound = engine().inspect_request(body, ctx)
+        except PolicyViolation as exc:
+            m().blocked.labels(ctx.agent, exc.code).inc()
+            record(ctx, started, exc.status)
+            return JSONResponse(exc.body(), status_code=exc.status, headers=policy_headers(ctx))
+
+        provider = state["provider"]
+        up_start = time.perf_counter()
+        try:
+            upstream = await provider.chat(outbound)
+        except ProviderError as exc:
+            m().upstream_errors.labels(provider.name).inc()
+            ctx.escalate("block", "upstream_error")
+            record(ctx, started, 502, {"upstream_error": str(exc)[:200]})
+            return JSONResponse(
+                {"error": {"type": "upstream_error", "message": str(exc), "request_id": ctx.request_id}},
+                status_code=502,
+                headers=policy_headers(ctx),
+            )
+        upstream_s = time.perf_counter() - up_start
+        m().upstream_latency.labels(provider.name).observe(upstream_s)
+
+        result = engine().inspect_response(upstream, ctx)
+        record(ctx, started, 200, {"upstream_ms": round(upstream_s * 1000, 3), "model": outbound.get("model"), "provider": provider.name})
+        return JSONResponse(result, headers=policy_headers(ctx))
+
+    @app.post("/v1/policy/check")
+    async def policy_check(request: Request) -> Response:
+        """Dry run: show what the gateway would send upstream, without calling the model."""
+        body = await read_json(request)
+        ctx = identify(request, body)
+        try:
+            outbound = engine().inspect_request(body, ctx)
+            status, payload = 200, {"allowed": True, "outbound": outbound}
+        except PolicyViolation as exc:
+            status, payload = 200, {"allowed": False, **exc.body()}
+        return JSONResponse(
+            {**payload, "decision": ctx.audit_fields(), "injection_matches": ctx.injection.matches},
+            status_code=status,
+            headers=policy_headers(ctx),
+        )
+
+    @app.post("/v1/tools/authorize")
+    async def authorize_tool(req: ToolAuthRequest, x_agent_id: str | None = Header(default=None)) -> dict[str, Any]:
+        """For agent runtimes that execute tools themselves: ask before running one."""
+        agent = req.agent or x_agent_id
+        profile, decision = engine().authorize_tool(agent, req.tool, req.arguments)
+        m().policy_hits.labels("tools", decision.reason, "authorize").inc()
+        if not decision.allowed:
+            m().blocked.labels(profile, "tool_call").inc()
+        audit.log({"event": "tool_authorize", "agent": agent, "policy_profile": profile, **decision.as_dict()})
+        return {"agent": agent, "policy_profile": profile, **decision.as_dict()}
+
+    @app.get("/v1/policy")
+    async def policy_summary() -> dict[str, Any]:
+        return engine().policy.summary()
+
+    @app.post("/admin/reload")
+    async def reload_policy(authorization: str | None = Header(default=None)) -> dict[str, Any]:
+        if not settings.admin_token:
+            raise HTTPException(403, "admin API disabled: set GATEWAY_ADMIN_TOKEN")
+        if not authorization or not hmac.compare_digest(authorization, f"Bearer {settings.admin_token}"):
+            raise HTTPException(401, "invalid admin token")
+        try:
+            new_policy = Policy.from_file(settings.policy_path)
+        except Exception as exc:  # keep serving the old policy on a bad file
+            raise HTTPException(422, f"policy not reloaded: {exc}") from exc
+        state["engine"] = Engine(new_policy)
+        m().policy_loads.inc()
+        return {"reloaded": True, **new_policy.summary()}
+
+    @app.get("/healthz")
+    async def healthz() -> dict[str, Any]:
+        return {"status": "ok", "provider": state["provider"].name, "version": __version__}
+
+    @app.get("/metrics")
+    async def metrics_endpoint() -> Response:
+        return Response(generate_latest(m().registry), media_type=CONTENT_TYPE_LATEST)
+
+    return app
+
+
+def app_factory() -> FastAPI:  # for `uvicorn --factory gateway.main:app_factory`
+    return create_app()
