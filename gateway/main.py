@@ -13,10 +13,12 @@ from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from pydantic import BaseModel
 
 from . import __version__, audit
+from .analytics import ClickHouseSink, EventSink, NullSink, event_row
 from .config import Settings
 from .engine import Engine, PolicyViolation, RequestContext
 from .metrics import Metrics
 from .policy import Policy
+from .pricing import PriceTable
 from .providers import Provider, ProviderError, build_provider
 
 # The chat endpoints read the body by hand (to pass unknown OpenAI fields through
@@ -92,11 +94,32 @@ class ToolAuthRequest(BaseModel):
     arguments: dict[str, Any] | str | None = None
 
 
+def _build_sink(settings: Settings, metrics: Metrics) -> EventSink:
+    if not settings.clickhouse_url:
+        return NullSink()
+    return ClickHouseSink(
+        settings.clickhouse_url,
+        database=settings.clickhouse_database,
+        table=settings.clickhouse_table,
+        user=settings.clickhouse_user,
+        password=settings.clickhouse_password,
+        batch_size=settings.analytics_batch_size,
+        flush_interval=settings.analytics_flush_seconds,
+        ttl_days=settings.analytics_ttl_days,
+        metrics=metrics,
+    )
+
+
 def create_app(
-    settings: Settings | None = None, provider: Provider | None = None, policy: Policy | None = None, metrics: Metrics | None = None
+    settings: Settings | None = None,
+    provider: Provider | None = None,
+    policy: Policy | None = None,
+    metrics: Metrics | None = None,
+    sink: EventSink | None = None,
 ) -> FastAPI:
     settings = settings or Settings.from_env()
     audit.configure(settings.audit_log_path)
+    metrics = metrics or Metrics()
     state: dict[str, Any] = {
         "engine": Engine(policy or Policy.from_file(settings.policy_path)),
         "provider": provider
@@ -108,13 +131,17 @@ def create_app(
             settings.mock_latency_ms,
             settings.default_model,
         ),
-        "metrics": metrics or Metrics(),
+        "metrics": metrics,
+        "prices": PriceTable.from_file(settings.pricing_path),
+        "sink": sink or _build_sink(settings, metrics),
     }
     state["metrics"].policy_loads.inc()
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
+        await state["sink"].start()
         yield
+        await state["sink"].aclose()
         await state["provider"].aclose()
 
     app = FastAPI(title="LLM Policy Gateway", version=__version__, lifespan=lifespan)
@@ -146,7 +173,15 @@ def create_app(
         for d in ctx.tool_calls_blocked:
             met.policy_hits.labels("tools", d.reason, "response").inc()
             met.blocked.labels(ctx.agent, "tool_call").inc()
-        audit.log({**ctx.audit_fields(), "status": status, "latency_ms": round(total * 1000, 3), **(extra or {})})
+        extra = extra or {}
+        if extra.get("prompt_tokens") or extra.get("completion_tokens"):
+            met.tokens.labels(ctx.agent, "prompt").inc(extra.get("prompt_tokens", 0))
+            met.tokens.labels(ctx.agent, "completion").inc(extra.get("completion_tokens", 0))
+        if extra.get("cost_usd"):
+            met.cost.labels(ctx.agent).inc(extra["cost_usd"])
+        entry = {**ctx.audit_fields(), "status": status, "latency_ms": round(total * 1000, 3), **extra}
+        audit.log(entry)
+        state["sink"].emit(event_row(entry))
 
     def policy_headers(ctx: RequestContext) -> dict[str, str]:
         headers = {
@@ -216,7 +251,7 @@ def create_app(
         except ProviderError as exc:
             m().upstream_errors.labels(provider.name).inc()
             ctx.escalate("block", "upstream_error")
-            record(ctx, started, 502, {"upstream_error": str(exc)[:200]})
+            record(ctx, started, 502, {"upstream_error": str(exc)[:200], "provider": provider.name, "model": outbound.get("model")})
             return JSONResponse(
                 {"error": {"type": "upstream_error", "message": str(exc), "request_id": ctx.request_id}},
                 status_code=502,
@@ -226,7 +261,22 @@ def create_app(
         m().upstream_latency.labels(provider.name).observe(upstream_s)
 
         result = engine().inspect_response(upstream, ctx)
-        record(ctx, started, 200, {"upstream_ms": round(upstream_s * 1000, 3), "model": outbound.get("model"), "provider": provider.name})
+        usage = upstream.get("usage") or {}
+        model = upstream.get("model") or outbound.get("model")
+        prompt_tokens, completion_tokens = int(usage.get("prompt_tokens") or 0), int(usage.get("completion_tokens") or 0)
+        record(
+            ctx,
+            started,
+            200,
+            {
+                "upstream_ms": round(upstream_s * 1000, 3),
+                "model": model,
+                "provider": provider.name,
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+                "cost_usd": state["prices"].cost(model, prompt_tokens, completion_tokens),
+            },
+        )
         return JSONResponse(result, headers=policy_headers(ctx))
 
     @app.post("/v1/policy/check", openapi_extra=_CHAT_BODY)
@@ -257,7 +307,21 @@ def create_app(
         m().policy_hits.labels("tools", decision.reason, "authorize").inc()
         if not decision.allowed:
             m().blocked.labels(profile, "tool_call").inc()
-        audit.log({"event": "tool_authorize", "agent": agent, "policy_profile": profile, **decision.as_dict()})
+        entry = {"event": "tool_authorize", "agent": agent, "policy_profile": profile, **decision.as_dict()}
+        audit.log(entry)
+        state["sink"].emit(
+            event_row(
+                {
+                    "agent": agent,
+                    "policy_profile": profile,
+                    "decision": "allow" if decision.allowed else "block",
+                    "reasons": [decision.reason],
+                    "status": 200,
+                    "tool_calls_blocked": [] if decision.allowed else [decision.as_dict()],
+                },
+                event="tool_authorize",
+            )
+        )
         return {"agent": agent, "policy_profile": profile, **decision.as_dict()}
 
     @app.get("/v1/policy")

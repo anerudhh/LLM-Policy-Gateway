@@ -39,3 +39,8 @@ class Metrics:
         )
         self.upstream_errors = Counter("gateway_upstream_errors_total", "Provider errors", ["provider"], registry=r)
         self.policy_loads = Counter("gateway_policy_loads", "Successful policy (re)loads", registry=r)
+        self.tokens = Counter("gateway_tokens_total", "Tokens reported by the provider", ["agent", "kind"], registry=r)
+        self.cost = Counter("gateway_cost_usd_total", "Estimated spend in USD (models with a known price)", ["agent"], registry=r)
+        self.analytics_events = Counter(
+            "gateway_analytics_events_total", "Analytics events by outcome: written, failed (retried), dropped", ["result"], registry=r
+        )

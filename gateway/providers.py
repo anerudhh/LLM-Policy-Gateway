@@ -184,6 +184,10 @@ class GeminiProvider:
 _CALL_DIRECTIVE = re.compile(r"#call:([\w.\-]+)\((\{.*?\})?\)", re.S)
 
 
+def _estimate_tokens(text: str) -> int:
+    return max(1, -(-len(text) // 4)) if text else 0  # ~4 characters per token, rounded up
+
+
 class MockProvider:
     """A deterministic stand-in for a model, for tests and demos.
 
@@ -191,7 +195,8 @@ class MockProvider:
       which is how tests and demos exercise the tool policy without a real model.
     * After tool results come back (the last message has role ``tool``), it answers with
       them instead, so an agent loop ends just as it would with a real model.
-    * Otherwise it echoes the last user message, showing exactly what reached the model."""
+    * Otherwise it echoes the last user message, showing exactly what reached the model.
+    * Token counts in ``usage`` are estimated at ~4 characters per token."""
 
     name = "mock"
 
@@ -212,7 +217,7 @@ class MockProvider:
                     break
                 results.append(_text_of(m.get("content")))
             summary = "; ".join(reversed(results))
-            return _completion(model, {"role": "assistant", "content": f"Here is what the tools returned: {summary}"})
+            return self._reply(body, model, {"role": "assistant", "content": f"Here is what the tools returned: {summary}"})
         last_user = next((m for m in reversed(messages) if m.get("role") == "user"), {})
         text = _text_of(last_user.get("content"))
         calls = _CALL_DIRECTIVE.findall(text)
@@ -221,8 +226,16 @@ class MockProvider:
                 {"id": f"call_{i}", "type": "function", "function": {"name": name, "arguments": args or "{}"}}
                 for i, (name, args) in enumerate(calls)
             ]
-            return _completion(model, {"role": "assistant", "content": None, "tool_calls": tool_calls}, "tool_calls")
-        return _completion(model, {"role": "assistant", "content": f"Echo: {text}"})
+            return self._reply(body, model, {"role": "assistant", "content": None, "tool_calls": tool_calls}, "tool_calls")
+        return self._reply(body, model, {"role": "assistant", "content": f"Echo: {text}"})
+
+    @staticmethod
+    def _reply(body: dict[str, Any], model: str, message: dict[str, Any], finish: str = "stop") -> dict[str, Any]:
+        """A completion with token counts estimated from text length, like a real provider's usage block."""
+        prompt = sum(_estimate_tokens(_text_of(m.get("content"))) for m in body.get("messages", []))
+        out = _estimate_tokens(message.get("content") or json.dumps(message.get("tool_calls") or ""))
+        usage = {"prompt_tokens": prompt, "completion_tokens": out, "total_tokens": prompt + out}
+        return _completion(model, message, finish, usage)
 
     async def aclose(self) -> None:
         return None

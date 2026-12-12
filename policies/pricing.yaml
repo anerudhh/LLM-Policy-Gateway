@@ -1,0 +1,16 @@
+# Token prices used to estimate the cost of each request (USD per 1M tokens).
+#
+# These are examples: check your provider's current price list before relying
+# on the numbers. A model that isn't listed gets no cost estimate (NULL in
+# ClickHouse) rather than a guess. Names match exactly or by prefix, so
+# "gpt-4o-mini" also covers "gpt-4o-mini-2024-07-18".
+
+currency: USD
+models:
+  gpt-4.1-mini: {input: 0.40, output: 1.60}
+  gpt-4o-mini: {input: 0.15, output: 0.60}
+
+  # Made-up prices for the mock model, so the demo dashboard shows costs.
+  # Remove these when you use a real provider.
+  demo-model: {input: 0.50, output: 1.50}
+  mock-1: {input: 0.50, output: 1.50}

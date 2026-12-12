@@ -10,6 +10,22 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
+    # A real ClickHouse server, so the analytics integration test runs on every push.
+    services:
+      clickhouse:
+        image: clickhouse/clickhouse-server:25.8
+        env:
+          CLICKHOUSE_DB: gateway
+          CLICKHOUSE_USER: test
+          CLICKHOUSE_PASSWORD: test
+        ports: ["8123:8123"]
+        options: >-
+          --health-cmd "wget --spider -q http://localhost:8123/ping"
+          --health-interval 5s --health-timeout 3s --health-retries 20
+    env:
+      CLICKHOUSE_TEST_URL: http://localhost:8123
+      CLICKHOUSE_TEST_USER: test
+      CLICKHOUSE_TEST_PASSWORD: test
     steps:
       - uses: actions/checkout@v4
 

@@ -13,7 +13,9 @@ response passes through it, and a YAML policy decides what happens:
   tool calls it returns.
 - **Every request is logged** as a JSON line: user, agent, decision, reasons, PII counts,
   injection score, latency. The log never contains prompt text.
-- **Prometheus metrics** and a provisioned **Grafana dashboard**.
+- **Prometheus metrics** and a provisioned **Grafana dashboard** for what is happening now.
+- **ClickHouse analytics** for history: every decision is stored as a row, with tokens used and
+  estimated cost, so you can ask who gets blocked, which rules fire and what each agent spends.
 
 It speaks the OpenAI chat-completions format, so an existing app only changes its base URL.
 Upstreams: OpenAI or any OpenAI-compatible server (Ollama, vLLM, LM Studio, Groq), Google
@@ -37,6 +39,7 @@ flowchart LR
     O2 --> A
     G -. JSON audit log .-> L[(stdout / file)]
     G -. /metrics .-> M[Prometheus] --> D[Grafana]
+    G -. one row per request, batched .-> CH[(ClickHouse)] --> D
 ```
 
 A policy is resolved per agent: `defaults`, deep-merged with the agent's overrides, with
@@ -49,7 +52,9 @@ defaults (no tools), so a new agent never starts out more privileged than the ba
 docker compose up --build
 ```
 
-Gateway on `:8080`, Prometheus on `:9090`, Grafana on `:3000` (the dashboard is the home page).
+Gateway on `:8080`, Prometheus on `:9090`, Grafana on `:3000` (the live dashboard is the home
+page; **LLM Gateway: Security analytics** is the ClickHouse one), and ClickHouse on `:8123`
+(its SQL page is at `localhost:8123/play`, user `gateway`, password `change-me`).
 To fill the dashboard with synthetic traffic:
 
 ```bash
@@ -106,6 +111,44 @@ pip install -r requirements-dev.txt
 uvicorn gateway.main:app_factory --factory --port 8080
 pytest
 ```
+
+## Analytics with ClickHouse
+
+Prometheus and ClickHouse answer different questions, so the gateway uses both:
+
+| | Prometheus | ClickHouse |
+|---|---|---|
+| Question | What is happening right now? | What happened, and to whom? |
+| Data | Counters and latency histograms | One row per request: user, agent, decision, reasons, injection signals, PII counts, blocked tools, tokens, cost, latency |
+| Example | Block rate over the last 5 minutes | Users blocked most this week, or spend per agent per day |
+| Per-user detail | No: user IDs as labels would overload it | Yes |
+
+The table schema is in [`gateway/analytics.py`](gateway/analytics.py). It's a `MergeTree` table
+partitioned by month, sorted by `(agent, ts)`, with a 90-day TTL. Ten example questions are in
+[`deploy/clickhouse/queries.sql`](deploy/clickhouse/queries.sql); paste them into
+`localhost:8123/play`. The Grafana **Security analytics** dashboard runs the same queries over
+its time range.
+
+**Design rules**
+
+- **Requests never wait for analytics.** Each event goes into an in-memory buffer, and a
+  background task writes batches through ClickHouse's HTTP interface. With ClickHouse on, the
+  median request took about 0.3 ms longer in the benchmark (1.13 → 1.41 ms for a normal question).
+- **Enforcement never depends on analytics.** If ClickHouse is down, the gateway keeps serving,
+  keeps the events in memory, retries, and counts any it has to drop
+  (`gateway_analytics_events_total{result="dropped"}`). The buffer is capped at 10,000 events. In
+  a live test I stopped ClickHouse mid-traffic: all 132 requests were served normally, and all
+  280 events were written once it came back.
+- **Cost is estimated only where a price is known.** Token counts come from the provider's
+  `usage` block. Prices come from [`policies/pricing.yaml`](policies/pricing.yaml), which you
+  edit. A model with no price gets `cost_usd = NULL`, never a guess. A blocked request costs 0,
+  since the model was never called. The mock model estimates tokens at ~4 characters each, and
+  `pricing.yaml` gives it a made-up price so the demo dashboard shows costs.
+
+Analytics are on when `GATEWAY_CLICKHOUSE_URL` is set (Docker Compose sets it). Leave it empty
+to run without ClickHouse. Grafana downloads the ClickHouse plugin the first time it starts with
+internet access; if the analytics dashboard says the plugin is missing, run
+`docker compose restart grafana`.
 
 ## Demo: a LangChain agent behind the gateway
 
@@ -223,7 +266,9 @@ Decisions, most severe first: `block` > `flag` > `tool_filtered` > `redact` > `a
 Configuration is read from `GATEWAY_*` environment variables (see `gateway/config.py`):
 `POLICY_PATH`, `PROVIDER`, `UPSTREAM_BASE_URL`, `UPSTREAM_API_KEY`, `DEFAULT_MODEL`,
 `UPSTREAM_TIMEOUT`, `AUDIT_LOG_PATH` (default stdout), `ADMIN_TOKEN`, `REQUIRE_AGENT_HEADER`,
-`MOCK_LATENCY_MS`.
+`MOCK_LATENCY_MS`, `PRICING_PATH`, and for analytics `CLICKHOUSE_URL`, `CLICKHOUSE_USER`,
+`CLICKHOUSE_PASSWORD`, `CLICKHOUSE_DATABASE`, `CLICKHOUSE_TABLE`, `ANALYTICS_BATCH_SIZE`,
+`ANALYTICS_FLUSH_SECONDS`, `ANALYTICS_TTL_DAYS`.
 
 ## Results
 
@@ -272,7 +317,8 @@ Policy cost grows linearly with prompt length, at roughly 1.3 ms per 1,000 chara
 regex whose leading keywords don't appear in the text; it cut the 3.5k-character case from
 12.8 ms to 4.5 ms.
 
-156 tests, 97% line coverage.
+169 tests, 96% line coverage. One of them writes to and reads from a real ClickHouse server; CI
+starts one as a service container so it runs on every push.
 
 ## Limitations
 
@@ -302,9 +348,12 @@ gateway/
   providers.py   OpenAI-compatible, Gemini, mock
   audit.py       JSON-lines audit log
   metrics.py     Prometheus metrics
-policies/default.yaml
+  analytics.py   ClickHouse event sink (batched, bounded, non-blocking) + table schema
+  pricing.py     token cost from policies/pricing.yaml
+policies/        default.yaml (the rules), pricing.yaml (token prices)
 tests/           unit + API tests; tests/adversarial/ = attack, benign and held-out sets
-scripts/         bench.py (latency), loadgen.py (dashboard traffic), build_dashboard.py
+scripts/         bench.py (latency), loadgen.py (dashboard traffic), build_dashboard.py,
+                 build_analytics_dashboard.py
 examples/agent/  LangChain support agent that runs behind the gateway
-deploy/          Prometheus config, Grafana provisioning and dashboard
+deploy/          Prometheus config, Grafana provisioning and two dashboards, ClickHouse example queries
 ```

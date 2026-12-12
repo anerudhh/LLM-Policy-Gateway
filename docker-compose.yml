@@ -10,11 +10,35 @@ services:
       GATEWAY_DEFAULT_MODEL: ${GATEWAY_DEFAULT_MODEL:-}
       GATEWAY_MOCK_LATENCY_MS: ${GATEWAY_MOCK_LATENCY_MS:-40}
       GATEWAY_ADMIN_TOKEN: ${GATEWAY_ADMIN_TOKEN:-change-me}
+      # Analytics: one row per request in ClickHouse. Leave GATEWAY_CLICKHOUSE_URL empty to turn off.
+      GATEWAY_CLICKHOUSE_URL: ${GATEWAY_CLICKHOUSE_URL-http://clickhouse:8123}
+      GATEWAY_CLICKHOUSE_USER: gateway
+      GATEWAY_CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:-change-me}
       # Audit records go to stdout as JSON lines: `docker compose logs -f gateway`.
       # Set GATEWAY_AUDIT_LOG_PATH (e.g. /var/log/gateway/audit.jsonl) to write a file instead.
     volumes:
       - ./policies:/app/policies:ro        # edit the YAML, then POST /admin/reload
     extra_hosts: ["host.docker.internal:host-gateway"]   # reach Ollama on the host
+    depends_on:
+      clickhouse: {condition: service_healthy}
+    restart: unless-stopped
+
+  clickhouse:
+    image: clickhouse/clickhouse-server:25.8
+    environment:
+      CLICKHOUSE_DB: gateway
+      CLICKHOUSE_USER: gateway
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:-change-me}
+    # Local only. http://localhost:8123/play is ClickHouse's built-in SQL page;
+    # try the queries in deploy/clickhouse/queries.sql there.
+    ports: ["127.0.0.1:8123:8123"]
+    volumes:
+      - clickhouse-data:/var/lib/clickhouse
+    healthcheck:
+      test: ["CMD", "wget", "--spider", "-q", "http://localhost:8123/ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
     restart: unless-stopped
 
   prometheus:
@@ -32,10 +56,15 @@ services:
       GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
       GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}
       GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/gateway.json
+      # Installs the ClickHouse datasource plugin in the background (needs internet once; kept in
+      # the grafana-plugins volume after that). Grafana still starts if the download fails.
+      GF_PLUGINS_PREINSTALL: grafana-clickhouse-datasource
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:-change-me}
     volumes:
       - ./deploy/grafana/provisioning:/etc/grafana/provisioning:ro
       - ./deploy/grafana/dashboards:/var/lib/grafana/dashboards:ro
-    depends_on: [prometheus]
+      - grafana-plugins:/var/lib/grafana/plugins
+    depends_on: [prometheus, clickhouse]
 
   # Optional: synthetic traffic so the dashboard has something to show.
   #   docker compose --profile demo up
@@ -47,3 +76,7 @@ services:
       - ./scripts:/app/scripts:ro
       - ./tests/adversarial:/app/tests/adversarial:ro
     entrypoint: ["python", "scripts/loadgen.py", "--url", "http://gateway:8080", "--rps", "8", "--duration", "0"]
+
+volumes:
+  clickhouse-data:
+  grafana-plugins:
